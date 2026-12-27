@@ -118,3 +118,9 @@ body:has(.ejs_start_button) #banner { top: calc(max(8px, env(safe-area-inset-top
 .ejs_popup_container:has(> h4) > .ejs_popup_body { height: calc(100% - 110px); }
 /* while one is open, our ☰ / quick buttons stay out of the way of its top buttons */
 body.rp-popup #menu-btn, body.rp-popup #quick, body.rp-popup #back { visibility: hidden; }
+
+/* crash screen: copyable technical details */
+#crash { overflow-y: auto; align-items: start; padding-top: max(20px, env(safe-area-inset-top)); }
+#crash .crash-box { margin: auto 0; }
+#crash-tech { white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; background: #141622; border: 1px solid #2a2e40; border-radius: 10px; padding: 10px; max-height: 45vh; overflow: auto; text-align: left; }
+#crash-tech[hidden] { display: none; }

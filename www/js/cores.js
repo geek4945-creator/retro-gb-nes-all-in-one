@@ -195,7 +195,8 @@ export function defaultCore(system, settings = DEFAULT_SETTINGS) {
   if ((system === 'gb' || system === 'gbc') && s.cores.includes(settings.gbCore)) return settings.gbCore;
   if (system === 'nes' && s.cores.includes(settings.nesCore)) return settings.nesCore;
   if (system === 'nds' && s.cores.includes(settings.dsCore)) return settings.dsCore;
-  if (system === 'n64' && isiOS()) return 'parallel_n64';             // EmulatorJS itself prefers ParaLLEl N64 on iOS Safari (memory)
+  // N64: Mupen64Plus-Next everywhere. ParaLLEl N64 in EmulatorJS 4.2.3 crashes on start ("memory access out of bounds"), so it is no longer the iPhone default;
+  // it stays selectable per game for anyone who wants to try it.
   return s.cores[0];
 }
 export function loadSettings() {

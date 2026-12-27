@@ -16,6 +16,10 @@ import { trackAudio, initStartButton, resumeAllAudio, audioBlocked } from './sta
 import { patchNipple, wrapSimulateInput, loadInvert } from './stick.js';
 import { loadUi, saveUi, UI_POS } from './ingameui.js';
 import { startPadNav } from './padnav.js';
+import { prepareN64, describeN64 } from './n64rom.js';
+import { unzipEntries } from './detect.js';
+import { loadSettings } from './cores.js';
+import { BUILD, VERSION, SHA } from './version.js';
 
 // Where EmulatorJS' loader, UI and cores come from: a PINNED release (see EJS_VERSION in cores.js), not "stable".
 // Override with window.RP_EJS_DATA for a self-hosted copy (README → Self-hosting EmulatorJS).
@@ -31,7 +35,7 @@ const FLUSH_MS = 60_000;      // battery-save flush (only while the game is runn
 const SNAP_MS = 90_000;       // auto-resume snapshot (not for DS: states are large, exit/background snapshots only)
 const STALL_MS = 12_000;      // no new frame for this long while running in the foreground == hung core
 const EARLY_MS = 15_000;      // a crash this soon after start triggers the automatic core fallback
-const CRASH_RE = /abort|RuntimeError|unreachable|memory access out of bounds|table index is out of bounds|null function|signature mismatch|Cannot enlarge memory|out of memory|integer divide by zero|stack overflow|invalid atomic/i;
+const CRASH_RE = /abort|RuntimeError|unreachable|memory access out of bounds|table index is out of bounds|null function|signature mismatch|Cannot enlarge memory|out of memory|integer divide by zero|stack overflow|maximum call stack|invalid atomic/i;
 
 let rom = null, started = false, startedAt = 0, crashed = false, leaving = false;
 let lastFrame = -1, lastFrameAt = 0, lastPersist = 0;
@@ -61,9 +65,12 @@ setInterval(flushSaves, FLUSH_MS);
 setInterval(() => { if (rom && rom.system !== 'nds' && !(SYSTEMS[rom.system] || {}).heavy) snapshot(); }, SNAP_MS);   // big-state systems (DS, N64, PS1, PSP, Saturn…) only snapshot on exit/background
 
 /* ---------- crash handling ---------- */
+let lastFault = null;          // { message, stack, kind, at } of the most recent core error, for "Copy crash details"
+let romInfo = null;            // { format, notes, size, file } of the ROM as handed to the emulator
 function crashScreen(reason, detail) {
   if (crashed) return; crashed = true; window.__rpCrashed = true;
   console.error('Core crash:', reason, detail || '');
+  if (reason && (!lastFault || lastFault.message !== String(reason))) lastFault = { message: String(reason), stack: detail ? String(detail) : '', kind: 'crash', at: Date.now() };
   try { emu() && emu().pause && emu().pause(true); } catch {}
   try { const a = emu() && emu().Module && emu().Module.AL && emu().Module.AL.currentCtx; a && a.audioCtx && a.audioCtx.suspend(); } catch {}
   status.hidden = true;
@@ -78,6 +85,7 @@ function crashScreen(reason, detail) {
   const alt = rom && altCore(rom.system, rom.core);
   const altBtn = $('#crash-alt'); altBtn.hidden = !alt;
   if (alt) altBtn.textContent = `Try another core: ${CORE_LABELS[alt] || alt}`;
+  try { $('#crash-tech').textContent = crashReport(); $('#crash-tech').hidden = true; $('#crash-details').textContent = 'Show technical details'; $('#crash-copy').textContent = 'Copy crash details'; } catch (e) { console.warn('crash details', e); }
   if (rom) { rom.crashes = (rom.crashes || 0) + 1; rom.lastCrash = Date.now(); db.putRom(rom).catch(() => {}); }
 }
 
@@ -86,20 +94,75 @@ async function switchCore() {
   rom.core = alt; await db.putRom(rom); await db.deleteState(rom.id).catch(() => {});
   location.replace(`player.html?id=${encodeURIComponent(rom.id)}&switched=1`);
 }
-function onFault(reason, detail) {
+function onFault(reason, detail, kind = 'watchdog') {
+  if (reason && !crashed) lastFault = { message: String(reason), stack: detail ? String(detail) : '', kind, at: Date.now() };
   if (crashed || leaving) return;
   const early = !started || Date.now() - startedAt < EARLY_MS;
   const key = 'rp.fb.' + id;
-  if (early && rom && altCore(rom.system, rom.core) && !sessionStorage.getItem(key)) {
+  const alt = autoFallbackCore();
+  if (early && alt && !sessionStorage.getItem(key)) {
     sessionStorage.setItem(key, '1');                   // automatic fallback, once per session, to avoid loops
     rom.crashes = (rom.crashes || 0) + 1;
-    console.warn('Early core failure, falling back to', altCore(rom.system, rom.core), reason);
+    console.warn('Early core failure, falling back to', alt, reason);
     switchCore(); return;
   }
   crashScreen(reason, detail);
 }
-addEventListener('error', (e) => { const m = (e.error && e.error.message) || e.message || ''; if (CRASH_RE.test(m)) onFault(m); });
-addEventListener('unhandledrejection', (e) => { const m = (e.reason && e.reason.message) || String(e.reason || ''); if (CRASH_RE.test(m)) onFault(m); });
+// N64: ParaLLEl N64 in EmulatorJS 4.2.3 crashes on start ("memory access out of bounds") even with standard ROMs, so an
+// early Mupen64Plus-Next failure must not be "rescued" by switching to it (that turned one crash into a guaranteed second
+// one, and saved ParaLLEl as this game's core). ParaLLEl -> Mupen64Plus-Next is still a useful fallback.
+function autoFallbackCore() {
+  if (!rom) return null;
+  const alt = altCore(rom.system, rom.core);
+  if (rom.system === 'n64' && alt === 'parallel_n64') return null;
+  return alt;
+}
+addEventListener('error', (e) => { const m = (e.error && e.error.message) || e.message || ''; if (CRASH_RE.test(m)) onFault(m, e.error && e.error.stack, 'error'); });
+addEventListener('unhandledrejection', (e) => { const m = (e.reason && e.reason.message) || String(e.reason || ''); if (CRASH_RE.test(m)) onFault(m, e.reason && e.reason.stack, 'unhandledrejection'); });
+// WebGL context loss (GPU reset, graphics memory pressure on phones): the picture freezes without a JS error otherwise.
+document.addEventListener('webglcontextlost', (e) => {
+  if (!started) return;
+  try { e.preventDefault(); } catch {}
+  onFault('Graphics context lost (WebGL): the graphics chip was reset or ran out of memory. Restart the game; if it keeps happening, pick the Fast preset in Settings.', '', 'webglcontextlost');
+}, true);
+
+/* ---------- crash report ("Copy crash details") ---------- */
+function webglStatus() {
+  try {
+    const c = document.createElement('canvas'); const g2 = c.getContext('webgl2');
+    const g = g2 || c.getContext('webgl');
+    let renderer = '';
+    if (g) { const d = g.getExtension('WEBGL_debug_renderer_info'); renderer = String(d ? g.getParameter(d.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER) || ''); }
+    let used = ''; try { used = emu() && typeof emu().webgl2Enabled === 'boolean' ? (emu().webgl2Enabled ? 'WebGL2 core build' : 'legacy WebGL1 core build') : ''; } catch {}
+    return (g2 ? 'WebGL2 available' : g ? 'WebGL1 only (no WebGL2)' : 'no WebGL') + (used ? ', ' + used : '') + (renderer ? ', ' + renderer : '');
+  } catch (e) { return 'unknown (' + e.message + ')'; }
+}
+function crashReport() {
+  const pr = window.__rpPreset || {};
+  const mb = (n) => (n / 1048576).toFixed(2) + ' MB';
+  const lines = [
+    'Retro Pocket crash report',
+    'App: ' + VERSION + ' (build ' + BUILD + ', ' + SHA + ')',
+    'Time: ' + new Date().toISOString(),
+    'Game: ' + (rom ? rom.title : '?'),
+    'System: ' + (rom ? rom.system : '?'),
+    'Core: ' + (rom ? rom.core : '?') + (params.get('switched') ? ' (after automatic core switch)' : ''),
+    'Preset: ' + (pr.preset || '?') + (pr.source ? ' (' + pr.source + ')' : '') + (pr.options ? ' ' + JSON.stringify(pr.options) : ''),
+    'Graphics: ' + webglStatus(),
+    'ROM: ' + (rom ? rom.file : '?') + ' (' + (rom && rom.data ? mb(rom.data.byteLength) : '?') + ')' + (romInfo ? ', format ' + romInfo.format + (romInfo.file !== rom.file ? ', loaded as ' + romInfo.file : '') + (romInfo.notes && romInfo.notes.length ? ' [' + romInfo.notes.join('; ') + ']' : '') : ''),
+    'Error: ' + (lastFault ? lastFault.message : ($('#crash-detail').textContent || '?')) + (lastFault && lastFault.kind ? ' [' + lastFault.kind + ']' : ''),
+    'Stack: ' + (lastFault && lastFault.stack ? String(lastFault.stack).split('\n').slice(0, 12).join('\n') : '(none)'),
+    'Screen: ' + screen.width + 'x' + screen.height + ' @' + (devicePixelRatio || 1) + 'x, cores ' + (navigator.hardwareConcurrency || '?') + ', RAM ' + (navigator.deviceMemory || '?') + ' GB',
+    'Device: ' + navigator.userAgent,
+  ];
+  return lines.join('\n');
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  try { const t = document.createElement('textarea'); t.value = text; t.setAttribute('readonly', ''); t.style.cssText = 'position:fixed;top:0;left:0;opacity:0'; document.body.appendChild(t); t.select(); const ok = document.execCommand('copy'); t.remove(); return ok; } catch { return false; }
+}
+$('#crash-details').onclick = () => { const t = $('#crash-tech'); t.hidden = !t.hidden; $('#crash-details').textContent = t.hidden ? 'Show technical details' : 'Hide technical details'; if (!t.hidden) t.textContent = crashReport(); };
+$('#crash-copy').onclick = async () => { const ok = await copyText(crashReport()); $('#crash-copy').textContent = ok ? 'Copied - paste it in a message' : 'Copy failed - use Show technical details'; if (!ok) $('#crash-tech').hidden = false; };
 
 setInterval(() => {                 // watchdog: the frame counter must keep advancing while we are running in the foreground
   if (!running()) { lastFrameAt = Date.now(); return; }
@@ -357,7 +420,23 @@ requestAnimationFrame(hotkeys);
     try { await navigator.serviceWorker.register('sw.js'); await navigator.serviceWorker.ready; } catch (e) { return fail(why + ' (' + e.message + ')'); }
     const u = new URL(location.href); u.searchParams.set('iso', '1'); location.replace(u.href); return;
   }
-  const file = new File([rom.data], rom.file, { type: 'application/octet-stream' });
+  // N64: older app versions (and the automatic crash fallback) stored ParaLLEl N64 as the game's core; that core crashes on
+  // start in EmulatorJS 4.2.3. Go back to Mupen64Plus-Next unless ParaLLEl was picked on purpose (Settings -> Default cores, or the game sheet).
+  if (rom.system === 'n64' && rom.core === 'parallel_n64' && !params.get('switched')) {
+    let chosen = false; try { chosen = rom.coreChoice === 'parallel_n64' || (loadSettings().cores || {}).n64 === 'parallel_n64'; } catch {}
+    if (!chosen) { rom.core = 'mupen64plus_next'; db.putRom(rom).catch(() => {}); console.info('[n64] core was ParaLLEl N64 (saved by an older version or a crash fallback); using Mupen64Plus-Next'); }
+  }
+  let romBytes = rom.data, romFile = rom.file;
+  if (rom.system === 'n64') {
+    try {
+      const prep = await prepareN64(rom.data, rom.file, unzipEntries);
+      romInfo = { format: prep.format, notes: prep.notes, file: prep.file };
+      romBytes = prep.data; romFile = prep.file;
+      if (prep.changed) console.info('[n64] ROM prepared:', prep.format, prep.notes.join('; '));
+    } catch (e) { console.warn('n64 rom prep', e); romInfo = { format: describeN64(rom.data), notes: ['prepare failed: ' + e.message], file: rom.file }; }
+  }
+  const file = new File([romBytes], romFile, { type: 'application/octet-stream' });
+  romBytes = null;
   try {
     const bios = await buildBios(rom.system);                       // user-supplied BIOS from IndexedDB, never bundled
     if (bios) { window.EJS_biosUrl = URL.createObjectURL(bios.file); window.__rpBios = bios.names; }
@@ -387,7 +466,7 @@ requestAnimationFrame(hotkeys);
   if (rom.system === 'nds') {
     try { ds = await import('./dstouch.js'); Object.assign(window.EJS_defaultOptions, ds.initialOptions(rom.core)); window.EJS_defaultOptions.lockMouse = 'disabled'; } catch (e) { console.warn('DS touch unavailable', e); ds = null; }
   }
-  window.EJS_ready = () => { status.hidden = true; try { emu().rewindEnabled = !HARDCORE && loadRewind(rom.system); } catch {} };   // read by the GameManager when the game starts
+  window.EJS_ready = () => { status.hidden = true; try { emu().rewindEnabled = !HARDCORE && rom.system !== 'n64' && loadRewind(rom.system); } catch {} };   // N64: never (a save state is ~16-20 MB, one per frame)   // read by the GameManager when the game starts
   window.EJS_shaders = RP_SHADERS;   // our LCD grid next to EmulatorJS' built-in shaders
   window.EJS_defaultControls = buildControls(loadPad(), loadGameMap(rom.id));
   window.EJS_onGameStart = () => { started = true; try { let inv = loadInvert(rom.system); addEventListener('storage', () => { inv = loadInvert(rom.system); }); wrapSimulateInput(emu().gameManager, () => inv); takeOverGamepad(emu()); } catch (e) { console.warn('stick invert', e); } if (window.__rpStartedBy === 'pad') setTimeout(() => { if (audioBlocked()) ptoast('🔇 Tap the screen once to turn the sound on'); }, 900); try { const m = emu().menu; m.open = m.toggle = () => {}; m.close(); } catch {} wake(); if (ds) { try { ds.startDsTouch(emu(), rom.core); addDsMenu(ds); } catch (e) { console.warn('DS touch failed', e); } } startedAt = Date.now(); lastFrameAt = Date.now(); status.hidden = true; if (!playTracker) { startSession(rom.id); playTracker = trackPlay(rom.id, running); } if (!HARDCORE && loadCheats(rom.id).some((c) => c.on)) setTimeout(() => { const n = applyCheats(emu().gameManager, rom.id); if (n) say(`🧪 ${n} cheat${n > 1 ? 's' : ''} active`); }, 300); padSig = ''; setTimeout(() => { applyControls(); syncPads({ announce: false }); try { applyLayout(emu(), rom.system); } catch (e) { console.warn('touch layout', e); } startFilter(emu(), rom.system, rom.id); quick.show(loadQuick()); }, 50); };
@@ -402,6 +481,26 @@ requestAnimationFrame(hotkeys);
     window.__rpPreset = { ...eff, options: popts };
     console.info('[perf] preset', eff.preset, '(' + eff.source + ')', PRESETS[eff.preset] && PRESETS[eff.preset].short);
   } catch (e) { console.warn('perf preset', e); }
+  if (rom.system === 'n64') {
+    // EmulatorJS picks the legacy WebGL1 core build when WebGL2 is switched off in its settings; that build crashes N64 on start
+    // ("table index is out of bounds"). Keep WebGL2 whenever the device has it.
+    let gl2 = false; try { gl2 = !!document.createElement('canvas').getContext('webgl2'); } catch {}
+    window.__rpWebGL2 = gl2;
+    if (gl2) {
+      window.EJS_defaultOptions.webgl2Enabled = 'enabled';
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k || !k.startsWith('ejs-' + rom.id + '-') || !k.endsWith('-settings')) continue;
+          const o = JSON.parse(localStorage.getItem(k));
+          if (o && o.settings && o.settings.webgl2Enabled === 'disabled') { o.settings.webgl2Enabled = 'enabled'; localStorage.setItem(k, JSON.stringify(o)); console.info('[n64] WebGL2 was switched off for this game; turned back on (the legacy WebGL1 N64 core crashes)'); }
+        }
+      } catch (e) { console.warn('webgl2 setting', e); }
+    } else {
+      const b = $('#banner'); b.textContent = 'This device / browser has no WebGL2. Nintendo 64 needs WebGL2 in this emulator version and will probably crash. Update Android System WebView / Chrome, or turn on WebGL2 in the browser.'; b.hidden = false;
+    }
+  }
+  if (rom.system === 'n64') window.EJS_defaultOptions.rewindEnabled = 'disabled';
   if (HARDCORE) Object.assign(window.EJS_defaultOptions, { rewindEnabled: 'disabled', 'slowMotion': 'disabled' });
   if (params.get('resume') === '1' && !HARDCORE) {
     const st = await db.getState(rom.id);

@@ -280,7 +280,8 @@ addEventListener('drop', async (e) => {
 async function openSheet(r) {
   const d = $('#sheet'); d.onclose = null;
   const sys = SYSTEMS[r.system];
-  const coreSel = el('select', { onchange: async () => { r.core = coreSel.value; await db.putRom(r); await db.deleteState(r.id).catch(() => {}); resumable.delete(r.id); toast('Core set to ' + r.core + ' (auto-resume snapshot cleared)'); } },
+  const coreSel = el('select', { onchange: async () => { r.core = coreSel.value; r.coreChoice = coreSel.value;   // picked on purpose: the N64 player keeps it (see player.js)
+      await db.putRom(r); await db.deleteState(r.id).catch(() => {}); resumable.delete(r.id); toast('Core set to ' + r.core + ' (auto-resume snapshot cleared)'); } },
     ...sys.cores.map((c) => el('option', { value: c, textContent: CORE_LABELS[c] || c, selected: c === r.core })));
   const sysSel = el('select', { onchange: async () => {
     r.system = sysSel.value; r.core = defaultCore(r.system, settings); await db.putRom(r); await db.deleteState(r.id).catch(() => {}); resumable.delete(r.id);
